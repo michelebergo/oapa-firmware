@@ -24,8 +24,11 @@ li{margin:0 0 6px}
 .dim{color:var(--dim);font-size:13px}
 .warn{color:var(--bad)}
 a{color:var(--accent)}
-esp-web-install-button button,button.install{background:var(--text);color:var(--bg);border:0;padding:10px 16px;font-weight:700;
+esp-web-install-button button,button.install,a.install{background:var(--text);color:var(--bg);border:0;padding:10px 16px;font-weight:700;
   letter-spacing:.06em;text-transform:uppercase;cursor:pointer;width:100%}
+a.install{display:block;text-align:center;text-decoration:none;font-size:13px}
+.card p{margin:0 0 12px}
+.tag{color:var(--dim);font-weight:400;letter-spacing:.06em}
 </style>
 </head>
 <body>
@@ -64,6 +67,18 @@ esp-web-install-button button,button.install{background:var(--text);color:var(--
 </esp-web-install-button>
 </div>
 </div>
+</div>
+
+<div class="card">
+<h2>Arduino Uno with DC motors <span class="tag">&middot; experimental</span></h2>
+<p>For a platform driven by two DC gear motors with encoders through an L298, instead of steppers. This is a separate sketch, not the firmware above: it answers the hand-move commands of the OAPA protocol over USB, and one encoder count is one step, so the TPPA plugin drives it like a stepper board. It has no WiFi and no web page, and the board does not run the alignment itself.</p>
+<ol>
+<li>Download the sketch and open it in the Arduino IDE; let it create the sketch folder when it asks.</li>
+<li>Select <b>Arduino Uno</b> and the board's port, then upload.</li>
+<li>Wiring, bench test and the settings to tune are in the comments at the top of the sketch.</li>
+</ol>
+<p class="dim">So far the sketch has been compiled and run against a simulated motor only. Try it on the bench, motors unloaded, before putting it under a telescope.</p>
+<a class="install" href="uno/oapa_dc_uno/oapa_dc_uno.ino" download>Download the sketch</a>
 </div>
 
 <div class="card">

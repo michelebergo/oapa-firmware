@@ -58,6 +58,12 @@ What moves to the hardware in that case:
 - **Logic level**: the ESP32 drives 3.3 V signals. Power the A4988's logic supply (`VDD`) from the 3.3 V rail, not 5 V, otherwise the step pulses sit too close to its input threshold. The LV8729 and DRV8825 accept 3.3 V logic directly.
 - **Enable**: active LOW on these modules, as on the TMC2209, so `ENABLE_PIN` needs no change.
 
+### Arduino Uno with DC motors (experimental)
+
+`uno/oapa_dc_uno/oapa_dc_uno.ino` is a separate sketch for a platform driven by two DC gear motors with quadrature encoders through an L298, on an Arduino Uno. It is not a build of this firmware: it answers the hand-move commands of the protocol (`?`, `!`, `$H`, `$J=`, `X<n>`, `Y<n>`) over USB, with one encoder count as one step, so a host drives it like a 1.2.3 stepper board. There is no servo loop: a move runs until the count is reached, slows down near the target and covers the last counts in short bumps. The alignment commands of protocol version 1 are answered `ok` like any unknown command, so the board does not align by itself, and there is no WiFi or web page.
+
+Wiring, bench commands and tuning constants are in the comments at the top of the sketch. Upload it with the Arduino IDE (board: Arduino Uno). It reports its own version in `$D?`, a diagnostic query that is not part of the protocol. So far it has been compiled and run against a simulated motor only.
+
 ## Web page and WiFi
 
 The board serves a phone page for use with ASIAIR: live error and chart, start/stop of the automatic alignment, an arrow pad for hand moves, calibration, settings, motor direction per axis, event log and firmware update.

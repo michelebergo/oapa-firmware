@@ -13,6 +13,8 @@ gets:
   firmware/<version>/<env>/*.bin the four images
   versions.json                  the latest version and its app image per env,
                                  read by the board's own page to offer the update
+  uno/oapa_dc_uno/oapa_dc_uno.ino  the Arduino Uno sketch for DC motors, offered
+                                 as a download (it has its own version)
 
 Parts are written separately rather than as one image from 0x0, so the NVS
 partition (0x9000, the board's settings) is left alone unless the user chooses
@@ -30,6 +32,7 @@ BOOT_APP0 = pathlib.Path.home() / ".platformio/packages/framework-arduinoespress
 # ESP32 with the min_spiffs table: bootloader, partition table, otadata (boot_app0), app0.
 OFFSETS = {"bootloader.bin": 0x1000, "partitions.bin": 0x8000, "boot_app0.bin": 0xE000, "firmware.bin": 0x10000}
 NOTES = "https://github.com/michelebergo/oapa-firmware/releases/tag/{version}"
+UNO_SKETCH = pathlib.Path("uno") / "oapa_dc_uno" / "oapa_dc_uno.ino"
 
 
 def main():
@@ -73,6 +76,8 @@ def main():
     page = (ROOT / "pages" / "index.html").read_text(encoding="utf-8")
     page = page.replace("{{VERSION}}", version).replace("{{NOTES_URL}}", NOTES.format(version=version))
     (out / "index.html").write_text(page, encoding="utf-8")
+    (out / UNO_SKETCH).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / UNO_SKETCH, out / UNO_SKETCH)
     (out / ".nojekyll").write_text("", encoding="utf-8")
     print(f"site for {version} in {out}")
 
