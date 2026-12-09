@@ -9,7 +9,8 @@
  *
  * There is no servo loop. A move is: run until N counts, slow down near the
  * target, cover the last counts with short bumps (drive briefly, brake, look
- * at the counter, again), brake. The encoder is only a counter; the plate
+ * at the counter, again), brake. How early to slow down is learnt from the
+ * motor itself, move after move. The encoder is only a counter; the plate
  * solve stays the real position reference.
  *
  * Not implemented here: the alignment commands of protocol version 1
@@ -46,7 +47,7 @@
 // firmware version of an OAPA board; this sketch implements the 1.2.3 wire
 // contract, hence the number. SKETCH_VERSION is this sketch's own version.
 #define FW_VERSION "1.2.3"
-#define SKETCH_VERSION "dc-uno-0.2"
+#define SKETCH_VERSION "dc-uno-0.3"
 
 // ---------------------------------------------------------------------------
 // Pins
@@ -75,7 +76,14 @@ const bool X_MOTOR_INVERT = false;
 const bool Y_MOTOR_INVERT = false;
 
 const uint8_t CREEP_PWM = 70;        // drive level for the last counts (0-255)
-const long SLOW_ZONE = 600;          // counts before the target where the approach starts
+const long SLOW_ZONE = 600;          // counts before the target where the approach starts, at least
+
+// A motor at speed needs room to slow down, and how much depends on the motor
+// and the driver. The sketch measures it: every time it brakes from speed it
+// notes how many counts that took, and starts the next approach that much
+// earlier. Kept as counts of room per count/SPEED_MS of speed, times 16.
+const unsigned int BRAKE_GAIN_START = 16 * 16;
+const unsigned int BRAKE_GAIN_MAX = 16 * 400;
 // In the approach the speed allowed falls with the distance left: remaining
 // counts / APPROACH_DIV per SPEED_MS, between APPROACH_MIN and APPROACH_MAX.
 // Above it the motor is braked, below it driven at the creep level.
@@ -138,6 +146,11 @@ struct Axis {
   long speedCount;
   unsigned long speedMs;
   long speed;         // counts per SPEED_MS
+  unsigned int brakeGain; // learnt room to slow down, see BRAKE_GAIN_START
+  bool brakeTiming;   // a slow-down from speed is being measured
+  long brakeStartCount;
+  long brakeStartSpeed;
+  long lastBrakeCounts; // counts the last slow-down from speed took
   bool fine;          // inside the fine zone, moving in bumps
   bool bumping;       // a bump is driving
   uint8_t bumpMs;     // bump length, adapted and kept between moves
@@ -184,8 +197,10 @@ long readCount(uint8_t i) {
 
 Axis axes[2] = {
   {X_IN1, X_IN2, X_PWM, X_MOTOR_INVERT, AXIS_IDLE, 0, 0, 1, 0, 0, false, false, 0, 0, 0, 0, 0, 0,
+   BRAKE_GAIN_START, false, 0, 0, 0,
    false, false, BUMP_MS_START, 0, 0, 0, 0, 0, 0},
   {Y_IN1, Y_IN2, Y_PWM, Y_MOTOR_INVERT, AXIS_IDLE, 0, 0, 1, 0, 0, false, false, 0, 0, 0, 0, 0, 0,
+   BRAKE_GAIN_START, false, 0, 0, 0,
    false, false, BUMP_MS_START, 0, 0, 0, 0, 0, 0},
 };
 
@@ -232,9 +247,24 @@ void beginMove(Axis &a, long c) {
   a.speedCount = c;
   a.speedMs = now;
   a.speed = 0;
+  a.brakeTiming = false;
   a.fine = false;
   a.bumping = false;
   a.state = AXIS_RUN;
+}
+
+// A slow-down from speed has ended after `counts`: remember how much room the
+// motor needs. `enough` is false when the target was passed before the motor
+// had slowed down. The estimate rises at once and comes down slowly.
+void learnBrake(Axis &a, long counts, bool enough) {
+  a.brakeTiming = false;
+  a.lastBrakeCounts = counts;
+  if (a.brakeStartSpeed <= 0) return;
+  long measured = counts * 16 / a.brakeStartSpeed;
+  measured += enough ? measured / 4 : measured; // margin; double it when it fell short
+  if (measured > BRAKE_GAIN_MAX) measured = BRAKE_GAIN_MAX;
+  if (measured >= (long)a.brakeGain) a.brakeGain = (unsigned int)measured;
+  else a.brakeGain = (unsigned int)((3L * a.brakeGain + measured) / 4);
 }
 
 // The last counts of a move. Never drives backward: a bump that goes past the
@@ -355,6 +385,7 @@ void serviceAxis(uint8_t i) {
 
   long remaining = (a.target - c) * a.dir;
   if (remaining <= 0) {
+    if (a.brakeTiming) learnBrake(a, labs(c - a.brakeStartCount), false);
     enterSettle(a, c);
     return;
   }
@@ -372,17 +403,25 @@ void serviceAxis(uint8_t i) {
     a.speedMs = now;
   }
 
+  if (a.brakeTiming && a.speed <= APPROACH_MAX) learnBrake(a, labs(c - a.brakeStartCount), true);
+
   if (remaining <= FINE_ZONE) {
     serviceFine(a, c, now, remaining);
     return;
   }
 
-  bool approach = remaining <= SLOW_ZONE;
+  // The approach starts earlier the faster the motor is going.
+  bool approach = remaining <= SLOW_ZONE + (long)a.brakeGain * a.speed / 16;
   long allowed = remaining / APPROACH_DIV;
   if (allowed < APPROACH_MIN) allowed = APPROACH_MIN;
   if (allowed > APPROACH_MAX) allowed = APPROACH_MAX;
   if (approach && a.speed > allowed) {
-    brake(a); // too fast for the last counts
+    if (!a.brakeTiming && a.speed > 2 * APPROACH_MAX) {
+      a.brakeTiming = true;
+      a.brakeStartCount = c;
+      a.brakeStartSpeed = a.speed;
+    }
+    brake(a); // too fast for what is left
     if (a.kick >= KICK_STEP / 2) a.kick -= KICK_STEP / 2;
     return;
   }
@@ -435,8 +474,9 @@ void handleStatusQuery() {
   Serial.println("ok");
 }
 
-// Bench diagnostics, not part of the OAPA protocol: true counts, where the
-// last move ended relative to its target, stalls and polarity flips.
+// Bench diagnostics, not part of the OAPA protocol. Per axis: true count,
+// where the last move ended relative to its target, stalls, polarity flips,
+// counts the last slow-down from speed took.
 void handleDebugQuery() {
   Serial.print("<D|sketch:");
   Serial.print(SKETCH_VERSION);
@@ -449,6 +489,8 @@ void handleDebugQuery() {
     Serial.print(axes[i].stalls);
     Serial.print(',');
     Serial.print(axes[i].flips);
+    Serial.print(',');
+    Serial.print(axes[i].lastBrakeCounts);
   }
   Serial.println("|>");
 }
@@ -488,7 +530,7 @@ void dispatchCommand(char *line) {
     Serial.println("ok");
     return;
   }
-  if (strncmp(line, "$D?", 3) == 0) {
+  if (strncmp(line, "$D", 2) == 0) {
     handleDebugQuery();
     return;
   }
@@ -519,14 +561,17 @@ void dispatchCommand(char *line) {
     return;
   }
 
+  // Direct move: X2000, Y-500; "X 2000" and "X+2000" are taken too.
   char first = line[0];
-  char second = line[1];
-  bool isX = first == 'X' || first == 'x';
-  bool isY = first == 'Y' || first == 'y';
-  if ((isX || isY) && (isdigit(second) || second == '-')) {
-    moveAxis(isX ? 0 : 1, true, (float)atol(line + 1), pwmFromFeed(DEFAULT_FEED));
-    Serial.println("ok");
-    return;
+  if (first == 'X' || first == 'Y') {
+    const char *number = line + 1;
+    while (*number == ' ') number++;
+    if (*number == '+') number++;
+    if (isdigit(*number) || (*number == '-' && isdigit(number[1]))) {
+      moveAxis(first == 'X' ? 0 : 1, true, (float)atol(number), pwmFromFeed(DEFAULT_FEED));
+      Serial.println("ok");
+      return;
+    }
   }
 
   // Driver settings (CX600, HY25, SX16) and anything unknown: acknowledged
@@ -580,9 +625,15 @@ void loop() {
     if (c == '\n' || c == '\r') {
       if (lineOverflow) {
         Serial.println("ok"); // longer than any command: unknown
-      } else if (lineLength > 0) {
+      } else {
+        // Typed by hand as well as sent by a program: drop the spaces around
+        // the command and take lower case too.
+        while (lineLength > 0 && lineBuffer[lineLength - 1] == ' ') lineLength--;
         lineBuffer[lineLength] = 0;
-        dispatchCommand(lineBuffer);
+        char *line = lineBuffer;
+        while (*line == ' ') line++;
+        for (char *p = line; *p; p++) *p = toupper(*p);
+        if (*line) dispatchCommand(line);
       }
       lineLength = 0;
       lineOverflow = false;
