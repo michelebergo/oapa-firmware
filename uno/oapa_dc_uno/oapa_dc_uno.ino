@@ -47,7 +47,7 @@
 // firmware version of an OAPA board; this sketch implements the 1.2.3 wire
 // contract, hence the number. SKETCH_VERSION is this sketch's own version.
 #define FW_VERSION "1.2.3"
-#define SKETCH_VERSION "dc-uno-0.3"
+#define SKETCH_VERSION "dc-uno-0.4"
 
 // ---------------------------------------------------------------------------
 // Pins
@@ -103,7 +103,8 @@ const uint8_t BUMP_MS_MAX = 30;
 
 const unsigned long KICK_MS = 40;    // no count for this long while driving: push harder
 const uint8_t KICK_STEP = 8;         // by this much each time
-const unsigned long STALL_MS = 1000; // no count for this long: give up, stop the axis
+const unsigned long STALL_MS = 1000; // no progress for this long: give up, stop the axis
+const unsigned int STUCK_EDGES = 400; // this many encoder edges without progress: stop at once
 const unsigned long SETTLE_MS = 100; // counts quiet for this long after braking: move over
 
 // A finished move reports its target when it stopped within this many counts
@@ -128,6 +129,11 @@ const float FEED_MAX = 3000;
 // ---------------------------------------------------------------------------
 
 enum AxisState : uint8_t { AXIS_IDLE, AXIS_RUN, AXIS_SETTLE };
+
+// Why the last move was given up, shown by $D?.
+const uint8_t FAULT_NONE = 0;
+const uint8_t FAULT_NO_COUNTS = 1;      // motor driven, no encoder edges: encoder not connected or not powered, or motor not turning
+const uint8_t FAULT_COUNT_STUCK = 2;    // edges arrive but the count goes nowhere: one encoder channel (B) is missing
 
 struct Axis {
   uint8_t in1, in2, pwmPin;
@@ -157,6 +163,10 @@ struct Axis {
   unsigned long bumpStartMs;
   long bumpStartCount;
   long bumpGoal;      // counts the running bump is meant to cover, 0 = none yet
+  long bestProgress;  // furthest the count has been from the start of this move
+  unsigned long progressMs; // when it last got further
+  unsigned int progressEdges;
+  uint8_t fault;      // FAULT_* of the last move
   long lastError;     // where the last move ended, minus its target
   unsigned int stalls;
   unsigned int flips;
@@ -168,17 +178,22 @@ struct Axis {
 
 volatile long encCount[2] = {0, 0};
 volatile int8_t encSign[2] = {1, 1};
+// Every edge seen on channel A, whichever way it counted. A motor that turns
+// with edges arriving and a count that goes nowhere has lost channel B.
+volatile unsigned int encEdges[2] = {0, 0};
 
 #ifndef HOST_SIM
 // One interrupt per edge of channel A; channel B gives the direction.
 void isrX() {
   uint8_t p = PIND;
+  encEdges[0]++;
   if (((p >> ENC_X_A) & 1) == ((p >> ENC_X_B) & 1)) encCount[0] -= encSign[0];
   else encCount[0] += encSign[0];
 }
 
 void isrY() {
   uint8_t p = PIND;
+  encEdges[1]++;
   if (((p >> ENC_Y_A) & 1) == ((p >> ENC_Y_B) & 1)) encCount[1] -= encSign[1];
   else encCount[1] += encSign[1];
 }
@@ -191,6 +206,13 @@ long readCount(uint8_t i) {
   return c;
 }
 
+unsigned int readEdges(uint8_t i) {
+  noInterrupts();
+  unsigned int e = encEdges[i];
+  interrupts();
+  return e;
+}
+
 // ---------------------------------------------------------------------------
 // Axes
 // ---------------------------------------------------------------------------
@@ -198,10 +220,12 @@ long readCount(uint8_t i) {
 Axis axes[2] = {
   {X_IN1, X_IN2, X_PWM, X_MOTOR_INVERT, AXIS_IDLE, 0, 0, 1, 0, 0, false, false, 0, 0, 0, 0, 0, 0,
    BRAKE_GAIN_START, false, 0, 0, 0,
-   false, false, BUMP_MS_START, 0, 0, 0, 0, 0, 0},
+   false, false, BUMP_MS_START, 0, 0, 0,
+   0, 0, 0, FAULT_NONE, 0, 0, 0},
   {Y_IN1, Y_IN2, Y_PWM, Y_MOTOR_INVERT, AXIS_IDLE, 0, 0, 1, 0, 0, false, false, 0, 0, 0, 0, 0, 0,
    BRAKE_GAIN_START, false, 0, 0, 0,
-   false, false, BUMP_MS_START, 0, 0, 0, 0, 0, 0},
+   false, false, BUMP_MS_START, 0, 0, 0,
+   0, 0, 0, FAULT_NONE, 0, 0, 0},
 };
 
 void drive(Axis &a, int8_t dir, uint8_t pwm) {
@@ -248,6 +272,10 @@ void beginMove(Axis &a, long c) {
   a.speedMs = now;
   a.speed = 0;
   a.brakeTiming = false;
+  a.bestProgress = 0;
+  a.progressMs = now;
+  a.progressEdges = readEdges((uint8_t)(&a - axes));
+  a.fault = FAULT_NONE;
   a.fine = false;
   a.bumping = false;
   a.state = AXIS_RUN;
@@ -380,6 +408,8 @@ void serviceAxis(uint8_t i) {
     interrupts();
     a.lastCount = c;
     a.speedCount = c;
+    a.bestProgress = labs(c - a.startCount);
+    a.progressMs = now;
     a.flips++;
   }
 
@@ -390,11 +420,28 @@ void serviceAxis(uint8_t i) {
     return;
   }
 
-  if (now - a.lastChangeMs >= STALL_MS) {
-    a.stalls++;
-    a.truthful = true;
-    enterSettle(a, c);
-    return;
+  // The count has to keep getting further from where the move started. A
+  // count that only flickers (one encoder channel missing) is not progress,
+  // and neither is silence: either way the motor is stopped here, so a bad
+  // encoder can never leave it running.
+  long progress = labs(c - a.startCount);
+  if (progress > a.bestProgress) {
+    a.bestProgress = progress;
+    a.progressMs = now;
+    a.progressEdges = readEdges(i);
+  } else {
+    unsigned int edges = readEdges(i) - a.progressEdges;
+    bool stuck = edges > STUCK_EDGES; // turning, and the count is not following: stop at once
+    if (stuck || now - a.progressMs >= STALL_MS) {
+      a.fault = stuck || edges > 20 ? FAULT_COUNT_STUCK : FAULT_NO_COUNTS;
+      a.stalls++;
+      a.truthful = true;
+      // What was learnt while pushing against nothing is not worth keeping.
+      a.kick = 0;
+      a.bumpMs = BUMP_MS_START;
+      enterSettle(a, c);
+      return;
+    }
   }
 
   if (now - a.speedMs >= SPEED_MS) {
@@ -476,7 +523,8 @@ void handleStatusQuery() {
 
 // Bench diagnostics, not part of the OAPA protocol. Per axis: true count,
 // where the last move ended relative to its target, stalls, polarity flips,
-// counts the last slow-down from speed took.
+// counts the last slow-down from speed took, fault of the last move (0 none,
+// 1 no encoder edges, 2 edges but the count is stuck: channel B missing).
 void handleDebugQuery() {
   Serial.print("<D|sketch:");
   Serial.print(SKETCH_VERSION);
@@ -491,6 +539,8 @@ void handleDebugQuery() {
     Serial.print(axes[i].flips);
     Serial.print(',');
     Serial.print(axes[i].lastBrakeCounts);
+    Serial.print(',');
+    Serial.print((unsigned int)axes[i].fault);
   }
   Serial.println("|>");
 }
