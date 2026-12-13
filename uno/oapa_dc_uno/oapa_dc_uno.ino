@@ -47,7 +47,7 @@
 // firmware version of an OAPA board; this sketch implements the 1.2.3 wire
 // contract, hence the number. SKETCH_VERSION is this sketch's own version.
 #define FW_VERSION "1.2.3"
-#define SKETCH_VERSION "dc-uno-0.4"
+#define SKETCH_VERSION "dc-uno-0.5"
 
 // ---------------------------------------------------------------------------
 // Pins
@@ -76,7 +76,7 @@ const bool X_MOTOR_INVERT = false;
 const bool Y_MOTOR_INVERT = false;
 
 const uint8_t CREEP_PWM = 70;        // drive level for the last counts (0-255)
-const long SLOW_ZONE = 600;          // counts before the target where the approach starts, at least
+const long SLOW_ZONE = 700;          // counts before the target where the approach starts, at least
 
 // A motor at speed needs room to slow down, and how much depends on the motor
 // and the driver. The sketch measures it: every time it brakes from speed it
@@ -92,14 +92,17 @@ const long APPROACH_MIN = 2;
 const long APPROACH_MAX = 30;
 const unsigned long SPEED_MS = 10;   // speed is measured over this window
 
-// The last counts are covered in bumps: drive for a few milliseconds, brake,
-// wait for the counter to go quiet, look how far it went. The bump length
-// adapts so that each bump covers about half of what is left.
-const long FINE_ZONE = 60;               // counts before the target where bumps start
+// The last counts are covered in bumps: drive for a moment, brake, wait for
+// the counter to go quiet, look how far it went. The sketch learns how many
+// counts a bump of a given length covers on this motor, and sizes each bump
+// to cover about half of what is left, so it closes in without passing the
+// target. Bump lengths are in ticks of 250 microseconds.
+const long FINE_ZONE = 400;              // counts before the target where bumps start
 const unsigned long BUMP_REST_MS = 20;   // counter quiet for this long: the bump is over
-const uint8_t BUMP_MS_START = 2;
-const uint8_t BUMP_MS_FIRM = 6;          // a bump this long that moves nothing needs more drive
-const uint8_t BUMP_MS_MAX = 30;
+const unsigned long BUMP_TICK_US = 250;
+const unsigned int BUMP_TICKS_START = 8; // 2 ms
+const unsigned int BUMP_TICKS_FIRM = 24; // a bump this long that moves nothing needs more drive
+const unsigned int BUMP_TICKS_MAX = 120; // 30 ms
 
 const unsigned long KICK_MS = 40;    // no count for this long while driving: push harder
 const uint8_t KICK_STEP = 8;         // by this much each time
@@ -110,7 +113,7 @@ const unsigned long SETTLE_MS = 100; // counts quiet for this long after braking
 // A finished move reports its target when it stopped within this many counts
 // of it, and carries the difference into the next move so it does not add
 // up. Outside this window the true count is reported.
-const long POS_TOLERANCE = 10;
+const long POS_TOLERANCE = 25;
 
 // The encoder counts backwards for this many counts at the start of a move:
 // its polarity is the other way round, flip it and carry on.
@@ -159,7 +162,10 @@ struct Axis {
   long lastBrakeCounts; // counts the last slow-down from speed took
   bool fine;          // inside the fine zone, moving in bumps
   bool bumping;       // a bump is driving
-  uint8_t bumpMs;     // bump length, adapted and kept between moves
+  unsigned int bumpTicks; // length of the bump in progress or just done
+  unsigned int bumpRefTicks; // learnt: a bump this long ...
+  long bumpRefMoved;         // ... covered this many counts; 0 = not known yet
+  unsigned long bumpStartUs;
   unsigned long bumpStartMs;
   long bumpStartCount;
   long bumpGoal;      // counts the running bump is meant to cover, 0 = none yet
@@ -220,11 +226,11 @@ unsigned int readEdges(uint8_t i) {
 Axis axes[2] = {
   {X_IN1, X_IN2, X_PWM, X_MOTOR_INVERT, AXIS_IDLE, 0, 0, 1, 0, 0, false, false, 0, 0, 0, 0, 0, 0,
    BRAKE_GAIN_START, false, 0, 0, 0,
-   false, false, BUMP_MS_START, 0, 0, 0,
+   false, false, BUMP_TICKS_START, 0, 0, 0, 0, 0, 0,
    0, 0, 0, FAULT_NONE, 0, 0, 0},
   {Y_IN1, Y_IN2, Y_PWM, Y_MOTOR_INVERT, AXIS_IDLE, 0, 0, 1, 0, 0, false, false, 0, 0, 0, 0, 0, 0,
    BRAKE_GAIN_START, false, 0, 0, 0,
-   false, false, BUMP_MS_START, 0, 0, 0,
+   false, false, BUMP_TICKS_START, 0, 0, 0, 0, 0, 0,
    0, 0, 0, FAULT_NONE, 0, 0, 0},
 };
 
@@ -295,6 +301,23 @@ void learnBrake(Axis &a, long counts, bool enough) {
   else a.brakeGain = (unsigned int)((3L * a.brakeGain + measured) / 4);
 }
 
+// Integer square root, rounded down.
+long isqrt(long n) {
+  long root = 0;
+  long bit = 1L << 28;
+  while (bit > n) bit >>= 2;
+  while (bit != 0) {
+    if (n >= root + bit) {
+      n -= root + bit;
+      root = (root >> 1) + bit;
+    } else {
+      root >>= 1;
+    }
+    bit >>= 2;
+  }
+  return root;
+}
+
 // The last counts of a move. Never drives backward: a bump that goes past the
 // target ends the move there, and the difference is carried into the next one.
 void serviceFine(Axis &a, long c, unsigned long now, long remaining) {
@@ -308,31 +331,50 @@ void serviceFine(Axis &a, long c, unsigned long now, long remaining) {
     return;
   }
   if (a.bumping) {
-    if (now - a.bumpStartMs < a.bumpMs) return;
+    if (micros() - a.bumpStartUs < (unsigned long)a.bumpTicks * BUMP_TICK_US) return;
     brake(a);
     a.bumping = false;
-    a.bumpStartMs = now; // reused as the start of the rest
+    a.bumpStartMs = now; // start of the rest
     return;
   }
   if (now - a.lastChangeMs < BUMP_REST_MS || now - a.bumpStartMs < BUMP_REST_MS) return;
 
+  // What did the last bump do?
+  bool stuck = false;
   if (a.bumpGoal > 0) {
     long moved = (c - a.bumpStartCount) * a.dir;
     if (moved <= 0) {
       // Nothing moved: a longer bump first, then a harder one.
-      if (a.bumpMs < BUMP_MS_FIRM) a.bumpMs++;
+      stuck = true;
+      if (a.bumpTicks < BUMP_TICKS_FIRM) a.bumpTicks += 4;
       else if (a.kick <= 255 - KICK_STEP) a.kick += KICK_STEP;
-      else if (a.bumpMs < BUMP_MS_MAX) a.bumpMs++;
-    } else if (moved > a.bumpGoal) {
-      // Too far: a shorter bump first, then a softer one.
-      if (a.bumpMs > 2) a.bumpMs--;
-      else if (a.kick >= KICK_STEP / 2) a.kick -= KICK_STEP / 2;
-      else if (a.bumpMs > 1) a.bumpMs--;
+      else if (a.bumpTicks < BUMP_TICKS_MAX) a.bumpTicks += 4;
+    } else {
+      a.bumpRefTicks = a.bumpTicks;
+      a.bumpRefMoved = moved;
     }
   }
+
+  // Size this bump for half of what is left, from the last bump that moved.
+  // The motor is still picking up speed during a bump, so distance grows
+  // faster than length: a longer bump is scaled by the square root of the
+  // distance wanted, a shorter one in proportion. Both err on the side of
+  // stopping short.
   a.bumpGoal = remaining > 1 ? remaining / 2 : 1;
+  if (!stuck && a.bumpRefMoved > 0) {
+    long ticks;
+    if (a.bumpGoal >= a.bumpRefMoved) ticks = (long)a.bumpRefTicks * isqrt(a.bumpGoal * 256 / a.bumpRefMoved) / 16;
+    else ticks = (long)a.bumpRefTicks * a.bumpGoal / a.bumpRefMoved;
+    if (ticks < 1) {
+      // Even the shortest bump goes further than wanted: push less hard.
+      ticks = 1;
+      if (a.kick >= KICK_STEP / 2) a.kick -= KICK_STEP / 2;
+    }
+    a.bumpTicks = ticks > (long)BUMP_TICKS_MAX ? BUMP_TICKS_MAX : (unsigned int)ticks;
+  }
   a.bumpStartCount = c;
   a.bumpStartMs = now;
+  a.bumpStartUs = micros();
   a.bumping = true;
   unsigned int level = (unsigned int)CREEP_PWM + a.kick;
   drive(a, a.dir, level > 255 ? 255 : (uint8_t)level);
@@ -438,7 +480,8 @@ void serviceAxis(uint8_t i) {
       a.truthful = true;
       // What was learnt while pushing against nothing is not worth keeping.
       a.kick = 0;
-      a.bumpMs = BUMP_MS_START;
+      a.bumpTicks = BUMP_TICKS_START;
+      a.bumpRefMoved = 0;
       enterSettle(a, c);
       return;
     }
